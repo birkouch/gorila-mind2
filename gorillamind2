@@ -1,0 +1,2340 @@
+"""
+GORILLA MIND PROFESSIONAL DESKTOP APPLICATION
+Production-Ready E-Commerce Platform
+
+Features:
+- Persistent cart with local storage
+- Advanced search and filtering
+- Professional UI/UX with loading states
+- Keyboard shortcuts support
+- Error handling and offline capability
+- Product badges and sorting
+- Sticky header, animations, stock status
+
+Installation:
+pip install PyQt5 requests beautifulsoup4
+
+Run: python app.py
+"""
+
+import sys
+import json
+import os
+from datetime import datetime
+from typing import List, Dict, Optional, Tuple
+import requests
+from bs4 import BeautifulSoup
+from PyQt5.QtWidgets import *
+from PyQt5.QtCore import *
+from PyQt5.QtGui import *
+
+# ==================== CONSTANTS ====================
+APP_NAME = "Gorilla Mind"
+VERSION = "1.0.0"
+CART_FILE = "gorilla_cart.json"
+PRODUCTS_CACHE = "gorilla_products_cache.json"
+CACHE_DURATION = 3600  # 1 hour cache
+
+# Professional color scheme
+COLORS = {
+    'primary': '#e63946',
+    'primary_hover': '#d62828',
+    'primary_light': '#f8d7da',
+    'secondary': '#2a9d8f',
+    'secondary_hover': '#21867a',
+    'dark': '#1a1a1a',
+    'dark_gray': '#2d2d2d',
+    'medium_gray': '#666666',
+    'light_gray': '#e0e0e0',
+    'lighter_gray': '#f5f5f5',
+    'bg': '#f8f9fa',
+    'white': '#ffffff',
+    'success': '#28a745',
+    'warning': '#ffc107',
+    'danger': '#dc3545',
+    'info': '#17a2b8',
+    'rating': '#ffa500',
+    'new': '#17a2b8',
+    'bestseller': '#e63946',
+    'sale': '#28a745'
+}
+
+# Animation durations
+ANIM_DURATIONS = {
+    'fast': 150,
+    'normal': 300,
+    'slow': 500
+}
+
+# ==================== DATA MODELS ====================
+class Product:
+    def __init__(self, name: str, desc: str, price: str, img_url: str, category: str, 
+                 variants: List[str] = None, rating: float = 4.5, reviews: int = 1000, 
+                 review_texts: List[str] = None, stock: int = 100, badge: str = None, 
+                 brand: str = "Gorilla Mind", tags: List[str] = None):
+        self.name = name
+        self.desc = desc
+        self.price = price
+        self.img_url = img_url
+        self.category = category
+        self.variants = variants or []
+        self.rating = rating
+        self.reviews = reviews
+        self.review_texts = review_texts or []
+        self.stock = stock
+        self.badge = badge  # "NEW", "BEST SELLER", "SALE", "LIMITED"
+        self.brand = brand
+        self.tags = tags or []
+        
+    def to_dict(self) -> Dict:
+        return {
+            'name': self.name,
+            'desc': self.desc,
+            'price': self.price,
+            'img_url': self.img_url,
+            'category': self.category,
+            'variants': self.variants,
+            'rating': self.rating,
+            'reviews': self.reviews,
+            'review_texts': self.review_texts,
+            'stock': self.stock,
+            'badge': self.badge,
+            'brand': self.brand,
+            'tags': self.tags
+        }
+    
+    @staticmethod
+    def from_dict(data: Dict) -> 'Product':
+        return Product(
+            data['name'], data['desc'], data['price'], data['img_url'],
+            data['category'], data.get('variants', []), data.get('rating', 4.5),
+            data.get('reviews', 1000), data.get('review_texts', []), 
+            data.get('stock', 100), data.get('badge'), data.get('brand', 'Gorilla Mind'),
+            data.get('tags', [])
+        )
+    
+    @property
+    def numeric_price(self) -> float:
+        try:
+            return float(self.price.replace('$', '').replace(',', ''))
+        except:
+            return 0.0
+
+class CartItem:
+    def __init__(self, product: Product, variant: str = None, quantity: int = 1):
+        self.product = product
+        self.variant = variant
+        self.quantity = quantity
+        self.added_at = datetime.now()
+    
+    def get_key(self) -> str:
+        return f"{self.product.name}_{self.variant or 'default'}"
+    
+    def to_dict(self) -> Dict:
+        return {
+            'product': self.product.to_dict(),
+            'variant': self.variant,
+            'quantity': self.quantity,
+            'added_at': self.added_at.isoformat()
+        }
+    
+    @staticmethod
+    def from_dict(data: Dict) -> 'CartItem':
+        item = CartItem(
+            Product.from_dict(data['product']),
+            data.get('variant'),
+            data.get('quantity', 1)
+        )
+        if 'added_at' in data:
+            item.added_at = datetime.fromisoformat(data['added_at'])
+        return item
+
+# ==================== ANIMATION HELPERS ====================
+class FadeAnimation(QPropertyAnimation):
+    def __init__(self, widget, start_val=0, end_val=1):
+        super().__init__(widget, b"windowOpacity")
+        self.setDuration(ANIM_DURATIONS['normal'])
+        self.setStartValue(start_val)
+        self.setEndValue(end_val)
+        self.setEasingCurve(QEasingCurve.InOutQuad)
+
+class SlideAnimation(QPropertyAnimation):
+    def __init__(self, widget, start_pos, end_pos):
+        super().__init__(widget, b"pos")
+        self.setDuration(ANIM_DURATIONS['normal'])
+        self.setStartValue(start_pos)
+        self.setEndValue(end_pos)
+        self.setEasingCurve(QEasingCurve.OutCubic)
+
+# ==================== LOADING STATES ====================
+class LoadingOverlay(QWidget):
+    def __init__(self, parent=None, message="Loading..."):
+        super().__init__(parent)
+        self.setStyleSheet(f"""
+            background-color: rgba(0, 0, 0, 180);
+            border-radius: 10px;
+        """)
+        
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignCenter)
+        
+        self.spinner = QLabel("⏳")
+        self.spinner.setFont(QFont("Arial", 48))
+        self.spinner.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.spinner, 0, Qt.AlignCenter)
+        
+        self.label = QLabel(message)
+        self.label.setFont(QFont("Arial", 10))
+        self.label.setStyleSheet(f"color: {COLORS['white']}; margin-top: 10px;")
+        self.label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.label)
+    
+    def set_message(self, message: str):
+        self.label.setText(message)
+
+class ErrorWidget(QWidget):
+    def __init__(self, message="An error occurred", retry_callback=None):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignCenter)
+        
+        icon = QLabel("⚠️")
+        icon.setFont(QFont("Arial", 48))
+        icon.setAlignment(Qt.AlignCenter)
+        layout.addWidget(icon)
+        
+        error_label = QLabel(message)
+        error_label.setFont(QFont("Arial", 12))
+        error_label.setStyleSheet(f"color: {COLORS['medium_gray']}; margin: 20px;")
+        error_label.setAlignment(Qt.AlignCenter)
+        error_label.setWordWrap(True)
+        layout.addWidget(error_label)
+        
+        if retry_callback:
+            retry_btn = QPushButton("Try Again")
+            retry_btn.setFixedSize(120, 40)
+            retry_btn.setCursor(Qt.PointingHandCursor)
+            retry_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {COLORS['primary']};
+                    color: {COLORS['white']};
+                    border: none;
+                    border-radius: 20px;
+                    font-size: 12px;
+                    font-weight: bold;
+                }}
+                QPushButton:hover {{
+                    background: {COLORS['primary_hover']};
+                }}
+            """)
+            retry_btn.clicked.connect(retry_callback)
+            layout.addWidget(retry_btn, 0, Qt.AlignCenter)
+
+class EmptyStateWidget(QWidget):
+    def __init__(self, message="No products found", icon="📦"):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignCenter)
+        
+        icon_label = QLabel(icon)
+        icon_label.setFont(QFont("Arial", 48))
+        icon_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(icon_label)
+        
+        message_label = QLabel(message)
+        message_label.setFont(QFont("Arial", 14))
+        message_label.setStyleSheet(f"color: {COLORS['medium_gray']}; margin: 10px;")
+        message_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(message_label)
+
+# ==================== APP STATE MANAGER ====================
+class AppState(QObject):
+    """Global application state manager with persistence"""
+    cart_updated = pyqtSignal()
+    products_loaded = pyqtSignal(list)
+    filter_changed = pyqtSignal()
+    error_occurred = pyqtSignal(str)
+    
+    def __init__(self):
+        super().__init__()
+        self.products: List[Product] = []
+        self.cart_items: Dict[str, CartItem] = {}
+        self.search_query = ""
+        self.active_category = "All"
+        self.active_filters = {
+            'category': "All",
+            'min_price': 0,
+            'max_price': 1000,
+            'in_stock_only': False,
+            'min_rating': 0
+        }
+        self.sort_by = "featured"  # featured, price_low, price_high, rating, name
+        self.load_cart()
+        self.load_products_cache()
+    
+    def add_to_cart(self, product: Product, variant: str = None) -> bool:
+        """Add product to cart with duplicate detection and stock check"""
+        if product.stock <= 0:
+            return False
+            
+        cart_item = CartItem(product, variant)
+        key = cart_item.get_key()
+        
+        # Check if we're trying to add more than available
+        if key in self.cart_items:
+            current_quantity = self.cart_items[key].quantity
+            if current_quantity >= product.stock:
+                return False
+        
+        if key in self.cart_items:
+            self.cart_items[key].quantity += 1
+        else:
+            self.cart_items[key] = cart_item
+        
+        self.save_cart()
+        self.cart_updated.emit()
+        return True
+    
+    def remove_from_cart(self, key: str):
+        """Remove item from cart"""
+        if key in self.cart_items:
+            del self.cart_items[key]
+            self.save_cart()
+            self.cart_updated.emit()
+    
+    def update_quantity(self, key: str, delta: int) -> bool:
+        """Update cart item quantity with stock validation"""
+        if key in self.cart_items:
+            new_quantity = self.cart_items[key].quantity + delta
+            product = self.cart_items[key].product
+            
+            if new_quantity <= 0:
+                self.remove_from_cart(key)
+                return True
+            elif new_quantity > product.stock:
+                return False
+            else:
+                self.cart_items[key].quantity = new_quantity
+                self.save_cart()
+                self.cart_updated.emit()
+                return True
+        return False
+    
+    def get_cart_total(self) -> float:
+        """Calculate total cart value"""
+        total = 0
+        for item in self.cart_items.values():
+            try:
+                price = float(item.product.price)
+                total += price * item.quantity
+            except:
+                pass
+        return total
+    
+    def get_cart_count(self) -> int:
+        """Get total items in cart"""
+        return sum(item.quantity for item in self.cart_items.values())
+    
+    def save_cart(self):
+        """Persist cart to disk"""
+        try:
+            data = {key: item.to_dict() for key, item in self.cart_items.items()}
+            with open(CART_FILE, 'w') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            print(f"Error saving cart: {e}")
+    
+    def load_cart(self):
+        """Load cart from disk"""
+        try:
+            if os.path.exists(CART_FILE):
+                with open(CART_FILE, 'r') as f:
+                    data = json.load(f)
+                    self.cart_items = {
+                        key: CartItem.from_dict(item) 
+                        for key, item in data.items()
+                    }
+        except Exception as e:
+            print(f"Error loading cart: {e}")
+    
+    def load_products_cache(self):
+        """Load products from cache if available"""
+        try:
+            if os.path.exists(PRODUCTS_CACHE):
+                with open(PRODUCTS_CACHE, 'r') as f:
+                    data = json.load(f)
+                    cache_time = data.get('timestamp', 0)
+                    # Check if cache is less than 1 hour old
+                    if datetime.now().timestamp() - cache_time < CACHE_DURATION:
+                        self.products = [Product.from_dict(p) for p in data.get('products', [])]
+                        if self.products:
+                            self.products_loaded.emit(self.products)
+        except Exception as e:
+            print(f"Error loading cache: {e}")
+    
+    def save_products_cache(self, products: List[Product]):
+        """Save products to cache"""
+        try:
+            data = {
+                'timestamp': datetime.now().timestamp(),
+                'products': [p.to_dict() for p in products]
+            }
+            with open(PRODUCTS_CACHE, 'w') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            print(f"Cache save error: {e}")
+    
+    def clear_cart(self):
+        """Clear all cart items"""
+        self.cart_items.clear()
+        self.save_cart()
+        self.cart_updated.emit()
+    
+    def apply_filters(self, products: List[Product]) -> List[Product]:
+        """Apply current filters and sorting to products"""
+        filtered = products.copy()
+        
+        # Category filter
+        if self.active_filters['category'] != "All":
+            filtered = [p for p in filtered if p.category == self.active_filters['category']]
+        
+        # Price filter
+        filtered = [p for p in filtered if 
+                   self.active_filters['min_price'] <= p.numeric_price <= self.active_filters['max_price']]
+        
+        # Stock filter
+        if self.active_filters['in_stock_only']:
+            filtered = [p for p in filtered if p.stock > 0]
+        
+        # Rating filter
+        filtered = [p for p in filtered if p.rating >= self.active_filters['min_rating']]
+        
+        # Search filter
+        if self.search_query:
+            query = self.search_query.lower()
+            filtered = [p for p in filtered if 
+                       query in p.name.lower() or 
+                       query in p.desc.lower() or 
+                       query in p.category.lower() or
+                       any(query in tag.lower() for tag in p.tags)]
+        
+        # Apply sorting
+        if self.sort_by == "price_low":
+            filtered.sort(key=lambda x: x.numeric_price)
+        elif self.sort_by == "price_high":
+            filtered.sort(key=lambda x: x.numeric_price, reverse=True)
+        elif self.sort_by == "rating":
+            filtered.sort(key=lambda x: x.rating, reverse=True)
+        elif self.sort_by == "name":
+            filtered.sort(key=lambda x: x.name.lower())
+        else:  # featured - keep original order
+            pass
+        
+        return filtered
+    
+    def get_available_categories(self) -> List[str]:
+        """Get unique categories from products"""
+        categories = ["All"]
+        if self.products:
+            categories.extend(sorted(set(p.category for p in self.products)))
+        return categories
+    
+    def get_price_range(self) -> Tuple[float, float]:
+        """Get min and max prices from products"""
+        if not self.products:
+            return (0, 100)
+        prices = [p.numeric_price for p in self.products]
+        return (min(prices), max(prices))
+
+# ==================== IMAGE LOADER WITH CACHE & PLACEHOLDER ====================
+class ImageLoader(QThread):
+    loaded = pyqtSignal(QPixmap)
+    error = pyqtSignal()
+    
+    def __init__(self, url: str, size: QSize = None):
+        super().__init__()
+        self.url = url
+        self.size = size or QSize(250, 250)
+    
+    def run(self):
+        if not self.url:
+            self.error.emit()
+            return
+        
+        try:
+            response = requests.get(self.url, timeout=10, headers={
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            })
+            response.raise_for_status()
+            
+            pixmap = QPixmap()
+            if pixmap.loadFromData(response.content):
+                # Scale
+                scaled_pixmap = pixmap.scaled(
+                    self.size, 
+                    Qt.KeepAspectRatio, 
+                    Qt.SmoothTransformation
+                )
+                self.loaded.emit(scaled_pixmap)
+            else:
+                self.error.emit()
+        except Exception as e:
+            print(f"Image load error for {self.url}: {e}")
+            self.error.emit()
+
+class PlaceholderPixmap:
+    """Generate placeholder images for products"""
+    @staticmethod
+    def create(size: QSize, text: str = "") -> QPixmap:
+        pixmap = QPixmap(size)
+        pixmap.fill(QColor(COLORS['lighter_gray']))
+        
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        
+        # Draw placeholder icon
+        font = QFont("Arial", 24)
+        painter.setFont(font)
+        painter.setPen(QColor(COLORS['medium_gray']))
+        
+        if text:
+            # Use first letter as icon
+            icon_text = text[0].upper() if text else "?"
+        else:
+            icon_text = "📦"
+        
+        painter.drawText(pixmap.rect(), Qt.AlignCenter, icon_text)
+        painter.end()
+        
+        return pixmap
+
+# ==================== LOADING SPINNER ====================
+class LoadingSpinner(QWidget):
+    def __init__(self, parent=None, size=40):
+        super().__init__(parent)
+        self.angle = 0
+        self.size = size
+        self.color = QColor(COLORS['primary'])
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.rotate)
+        self.timer.start(30)
+        self.setFixedSize(size, size)
+    
+    def rotate(self):
+        self.angle = (self.angle + 12) % 360
+        self.update()
+    
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.translate(self.width() / 2, self.height() / 2)
+        painter.rotate(self.angle)
+        
+        for i in range(12):
+            painter.save()
+            painter.rotate(i * 30)
+            alpha = int(255 * (i + 1) / 12)
+            self.color.setAlpha(alpha)
+            painter.setPen(QPen(self.color, 3, Qt.RoundCap))
+            painter.drawLine(0, -self.size/3, 0, -self.size/2.5)
+            painter.restore()
+
+# ==================== BADGE WIDGET ====================
+class BadgeWidget(QLabel):
+    def __init__(self, text: str, parent=None):
+        super().__init__(text, parent)
+        self.setFixedHeight(22)
+        self.setAlignment(Qt.AlignCenter)
+        
+        # Determine badge color
+        text_upper = text.upper()
+        if "NEW" in text_upper:
+            bg_color = COLORS['new']
+        elif "BEST" in text_upper or "POPULAR" in text_upper:
+            bg_color = COLORS['bestseller']
+        elif "SALE" in text_upper or "DISCOUNT" in text_upper:
+            bg_color = COLORS['sale']
+        elif "LIMITED" in text_upper:
+            bg_color = COLORS['warning']
+        else:
+            bg_color = COLORS['primary']
+        
+        self.setStyleSheet(f"""
+            QLabel {{
+                background: {bg_color};
+                color: #ffffff;
+                border-radius: 11px;
+                padding: 2px 10px;
+                font-size: 9px;
+                font-weight: bold;
+                letter-spacing: 0.5px;
+                margin: 2px;
+            }}
+        """)
+
+# ==================== STICKY HEADER ====================
+class StickyHeader(QFrame):
+    def __init__(self, state: AppState):
+        super().__init__()
+        self.state = state
+        self.setFixedHeight(70)
+        self.setup_ui()
+        
+        # Update cart count initially
+        self.update_cart_count()
+        self.state.cart_updated.connect(self.update_cart_count)
+    
+    def setup_ui(self):
+        self.setStyleSheet(f"""
+            QFrame {{
+                background: {COLORS['dark']};
+                border-bottom: 3px solid {COLORS['primary']};
+            }}
+        """)
+        
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(25, 0, 25, 0)
+        
+        # Logo
+        logo_btn = QPushButton("🏋️ " + APP_NAME.upper())
+        logo_btn.setCursor(Qt.PointingHandCursor)
+        logo_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent;
+                color: {COLORS['white']};
+                border: none;
+                font-size: 20px;
+                font-weight: bold;
+                letter-spacing: 2px;
+                padding: 0;
+            }}
+            QPushButton:hover {{
+                color: {COLORS['primary']};
+            }}
+        """)
+        logo_btn.clicked.connect(lambda: self.filter_category("All"))
+        layout.addWidget(logo_btn)
+        
+        layout.addStretch()
+        
+        # Search bar with suggestions
+        search_container = QWidget()
+        search_layout = QHBoxLayout(search_container)
+        search_layout.setContentsMargins(0, 0, 0, 0)
+        
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search products... (Ctrl+F)")
+        self.search_input.setFixedWidth(320)
+        self.search_input.setFixedHeight(36)
+        self.search_input.setStyleSheet(f"""
+            QLineEdit {{
+                background: {COLORS['dark_gray']};
+                border: 2px solid #3d3d3d;
+                border-radius: 18px;
+                padding: 0 15px 0 38px;
+                color: {COLORS['white']};
+                font-size: 12px;
+            }}
+            QLineEdit:focus {{
+                border-color: {COLORS['primary']};
+            }}
+        """)
+        self.search_input.textChanged.connect(self.on_search)
+        
+        # Search icon
+        search_icon = QLabel("🔍")
+        search_icon.setStyleSheet(f"color: {COLORS['medium_gray']}; padding-left: 12px;")
+        search_icon.setFixedSize(20, 36)
+        search_layout.addWidget(search_icon)
+        search_layout.addWidget(self.search_input)
+        
+        layout.addWidget(search_container)
+        
+        layout.addSpacing(20)
+        
+        # Sort dropdown
+        self.sort_combo = QComboBox()
+        self.sort_combo.addItems([
+            "Sort: Featured", 
+            "Sort: Price Low to High", 
+            "Sort: Price High to Low", 
+            "Sort: Highest Rated",
+            "Sort: Name A-Z"
+        ])
+        self.sort_combo.setFixedHeight(36)
+        self.sort_combo.setFixedWidth(180)
+        self.sort_combo.setCursor(Qt.PointingHandCursor)
+        self.sort_combo.setStyleSheet(f"""
+            QComboBox {{
+                background: {COLORS['dark_gray']};
+                border: 2px solid #3d3d3d;
+                border-radius: 6px;
+                padding: 0 12px;
+                color: {COLORS['white']};
+                font-size: 11px;
+            }}
+            QComboBox:hover {{
+                border-color: {COLORS['primary']};
+            }}
+            QComboBox::drop-down {{
+                border: none;
+                width: 30px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: {COLORS['dark_gray']};
+                border: 2px solid {COLORS['primary']};
+                color: {COLORS['white']};
+                selection-background-color: {COLORS['primary']};
+                selection-color: {COLORS['white']};
+            }}
+        """)
+        self.sort_combo.currentIndexChanged.connect(self.on_sort_changed)
+        layout.addWidget(self.sort_combo)
+        
+        layout.addSpacing(15)
+        
+        # Cart button with badge
+        self.cart_btn = QPushButton()
+        self.cart_btn.setFixedSize(130, 36)
+        self.cart_btn.setCursor(Qt.PointingHandCursor)
+        self.cart_btn.clicked.connect(self.show_cart)
+        self.update_cart_button_style()
+        
+        layout.addWidget(self.cart_btn)
+    
+    def on_search(self, text: str):
+        """Handle search with debounce"""
+        self.state.search_query = text
+        self.state.filter_changed.emit()
+    
+    def on_sort_changed(self, index: int):
+        sort_map = {
+            0: "featured",
+            1: "price_low",
+            2: "price_high", 
+            3: "rating",
+            4: "name"
+        }
+        self.state.sort_by = sort_map.get(index, "featured")
+        self.state.filter_changed.emit()
+    
+    def filter_category(self, category: str):
+        self.state.active_filters['category'] = category
+        self.state.filter_changed.emit()
+    
+    def update_cart_count(self):
+        count = self.state.get_cart_count()
+        self.cart_btn.setText(f"🛒 Cart ({count})")
+        self.update_cart_button_style()
+    
+    def update_cart_button_style(self):
+        count = self.state.get_cart_count()
+        if count > 0:
+            self.cart_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {COLORS['primary']};
+                    color: {COLORS['white']};
+                    border: none;
+                    border-radius: 18px;
+                    font-size: 11px;
+                    font-weight: bold;
+                }}
+                QPushButton:hover {{
+                    background: {COLORS['primary_hover']};
+                }}
+            """)
+        else:
+            self.cart_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {COLORS['dark_gray']};
+                    color: {COLORS['medium_gray']};
+                    border: 2px solid {COLORS['medium_gray']};
+                    border-radius: 18px;
+                    font-size: 11px;
+                    font-weight: bold;
+                }}
+                QPushButton:hover {{
+                    border-color: {COLORS['primary']};
+                    color: {COLORS['primary']};
+                }}
+            """)
+    
+    def show_cart(self):
+        # This will be connected by MainWindow
+        pass
+
+# ==================== FILTER SIDEBAR ====================
+class FilterSidebar(QWidget):
+    def __init__(self, state: AppState):
+        super().__init__()
+        self.state = state
+        self.setFixedWidth(220)
+        self.setup_ui()
+    
+    def setup_ui(self):
+        self.setStyleSheet(f"""
+            QWidget {{
+                background: {COLORS['white']};
+                border-right: 1px solid {COLORS['light_gray']};
+            }}
+        """)
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(15)
+        
+        # Title
+        title = QLabel("FILTERS")
+        title.setFont(QFont("Arial", 12, QFont.Bold))
+        title.setStyleSheet(f"color: {COLORS['dark']}; margin-bottom: 10px;")
+        layout.addWidget(title)
+        
+        # Categories
+        cat_label = QLabel("CATEGORIES")
+        cat_label.setFont(QFont("Arial", 9, QFont.Bold))
+        cat_label.setStyleSheet(f"color: {COLORS['medium_gray']};")
+        layout.addWidget(cat_label)
+        
+        self.category_group = QButtonGroup(self)
+        self.category_group.setExclusive(True)
+        
+        categories = self.state.get_available_categories()
+        for category in categories:
+            btn = QRadioButton(category)
+            btn.setCursor(Qt.PointingHandCursor)
+            if category == "All":
+                btn.setChecked(True)
+            btn.toggled.connect(lambda checked, c=category: self.on_category_toggled(c, checked))
+            self.category_group.addButton(btn)
+            layout.addWidget(btn)
+        
+        layout.addSpacing(20)
+        
+        # Price Range
+        price_label = QLabel("PRICE RANGE")
+        price_label.setFont(QFont("Arial", 9, QFont.Bold))
+        price_label.setStyleSheet(f"color: {COLORS['medium_gray']};")
+        layout.addWidget(price_label)
+        
+        min_price, max_price = self.state.get_price_range()
+        self.price_slider = QSlider(Qt.Horizontal)
+        self.price_slider.setRange(int(min_price), int(max_price))
+        self.price_slider.setValue(int(max_price))
+        self.price_slider.setStyleSheet("""
+            QSlider::groove:horizontal {
+                height: 4px;
+                background: #ddd;
+                border-radius: 2px;
+            }
+            QSlider::handle:horizontal {
+                background: #e63946;
+                width: 16px;
+                height: 16px;
+                margin: -6px 0;
+                border-radius: 8px;
+            }
+        """)
+        self.price_slider.valueChanged.connect(self.on_price_changed)
+        layout.addWidget(self.price_slider)
+        
+        self.price_label = QLabel(f"Up to ${max_price}")
+        self.price_label.setFont(QFont("Arial", 9))
+        self.price_label.setStyleSheet(f"color: {COLORS['medium_gray']};")
+        layout.addWidget(self.price_label, 0, Qt.AlignCenter)
+        
+        layout.addSpacing(20)
+        
+        # Stock filter
+        self.stock_checkbox = QCheckBox("In Stock Only")
+        self.stock_checkbox.setCursor(Qt.PointingHandCursor)
+        self.stock_checkbox.stateChanged.connect(self.on_stock_changed)
+        layout.addWidget(self.stock_checkbox)
+        
+        # Rating filter
+        rating_label = QLabel("MINIMUM RATING")
+        rating_label.setFont(QFont("Arial", 9, QFont.Bold))
+        rating_label.setStyleSheet(f"color: {COLORS['medium_gray']}; margin-top: 10px;")
+        layout.addWidget(rating_label)
+        
+        self.rating_combo = QComboBox()
+        self.rating_combo.addItems(["Any", "4+ Stars", "4.5+ Stars"])
+        self.rating_combo.setCurrentIndex(0)
+        self.rating_combo.currentIndexChanged.connect(self.on_rating_changed)
+        layout.addWidget(self.rating_combo)
+        
+        layout.addStretch()
+        
+        # Clear filters button
+        clear_btn = QPushButton("Clear All Filters")
+        clear_btn.setCursor(Qt.PointingHandCursor)
+        clear_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent;
+                color: {COLORS['primary']};
+                border: 2px solid {COLORS['primary']};
+                border-radius: 6px;
+                padding: 8px;
+                font-size: 11px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background: {COLORS['primary_light']};
+            }}
+        """)
+        clear_btn.clicked.connect(self.clear_filters)
+        layout.addWidget(clear_btn)
+    
+    def on_category_toggled(self, category: str, checked: bool):
+        if checked:
+            self.state.active_filters['category'] = category
+            self.state.filter_changed.emit()
+    
+    def on_price_changed(self, value: int):
+        self.state.active_filters['max_price'] = value
+        self.price_label.setText(f"Up to ${value}")
+        self.state.filter_changed.emit()
+    
+    def on_stock_changed(self, state: int):
+        self.state.active_filters['in_stock_only'] = (state == Qt.Checked)
+        self.state.filter_changed.emit()
+    
+    def on_rating_changed(self, index: int):
+        rating_map = {0: 0, 1: 4.0, 2: 4.5}
+        self.state.active_filters['min_rating'] = rating_map.get(index, 0)
+        self.state.filter_changed.emit()
+    
+    def clear_filters(self):
+        # Reset UI
+        for btn in self.category_group.buttons():
+            if btn.text() == "All":
+                btn.setChecked(True)
+                break
+        
+        max_price = self.state.get_price_range()[1]
+        self.price_slider.setValue(int(max_price))
+        self.stock_checkbox.setChecked(False)
+        self.rating_combo.setCurrentIndex(0)
+        
+        # Reset state
+        self.state.active_filters = {
+            'category': "All",
+            'min_price': 0,
+            'max_price': max_price,
+            'in_stock_only': False,
+            'min_rating': 0
+        }
+        self.state.filter_changed.emit()
+
+# ==================== HERO CAROUSEL ====================
+class HeroCarousel(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.current = 0
+        self.slides = [
+            ("NEW FLAVOR", "RED GUMMY FISH", "Experience the latest sensation", "Shop Now"),
+            ("MOST POPULAR", "GORILLA MODE", "The #1 Pre-Workout", "Shop Now"),
+            ("LIMITED TIME", "HOLIDAY SALE", "Up to 30% off selected items", "View Offers")
+        ]
+        self.setup_ui()
+        
+        # Auto-rotate slides
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.next_slide)
+        self.timer.start(5000)
+    
+    def setup_ui(self):
+        self.setFixedHeight(320)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        
+        self.stack = QStackedWidget()
+        
+        for title, subtitle, desc, btn_text in self.slides:
+            slide = self.create_slide(title, subtitle, desc, btn_text)
+            self.stack.addWidget(slide)
+        
+        layout.addWidget(self.stack)
+        
+        # Navigation dots
+        dots = QHBoxLayout()
+        dots.setAlignment(Qt.AlignCenter)
+        dots.setContentsMargins(0, 10, 0, 20)
+        
+        self.dot_btns = []
+        for i in range(len(self.slides)):
+            dot = QPushButton()
+            dot.setFixedSize(10, 10)
+            dot.setCursor(Qt.PointingHandCursor)
+            dot.clicked.connect(lambda _, idx=i: self.go_to_slide(idx))
+            self.dot_btns.append(dot)
+            dots.addWidget(dot)
+        
+        self.update_dots()
+        layout.addLayout(dots)
+    
+    def create_slide(self, title: str, subtitle: str, desc: str, btn_text: str) -> QWidget:
+        slide = QWidget()
+        slide.setStyleSheet(f"""
+            QWidget {{
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 {COLORS['dark']}, stop:0.5 {COLORS['dark_gray']}, 
+                    stop:1 {COLORS['dark']});
+            }}
+        """)
+        
+        layout = QVBoxLayout(slide)
+        layout.setAlignment(Qt.AlignCenter)
+        
+        # Title
+        t = QLabel(title)
+        t.setFont(QFont("Arial", 13, QFont.Bold))
+        t.setStyleSheet(f"color: {COLORS['primary']}; letter-spacing: 3px;")
+        t.setAlignment(Qt.AlignCenter)
+        layout.addWidget(t)
+        
+        # Subtitle
+        st = QLabel(subtitle)
+        st.setFont(QFont("Arial", 32, QFont.Bold))
+        st.setStyleSheet(f"color: {COLORS['white']}; letter-spacing: 2px; margin: 8px 0;")
+        st.setAlignment(Qt.AlignCenter)
+        layout.addWidget(st)
+        
+        # Description
+        desc_label = QLabel(desc)
+        desc_label.setFont(QFont("Arial", 11))
+        desc_label.setStyleSheet(f"color: {COLORS['light_gray']}; margin-bottom: 20px;")
+        desc_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(desc_label)
+        
+        # Button
+        btn = QPushButton(btn_text)
+        btn.setFixedSize(150, 42)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['primary']};
+                color: {COLORS['white']};
+                border: none;
+                border-radius: 21px;
+                font-size: 12px;
+                font-weight: bold;
+                letter-spacing: 1px;
+            }}
+            QPushButton:hover {{
+                background: {COLORS['primary_hover']};
+                transform: scale(1.05);
+            }}
+        """)
+        layout.addWidget(btn, 0, Qt.AlignCenter)
+        
+        return slide
+    
+    def next_slide(self):
+        self.current = (self.current + 1) % len(self.slides)
+        self.stack.setCurrentIndex(self.current)
+        self.update_dots()
+    
+    def go_to_slide(self, idx: int):
+        self.current = idx
+        self.stack.setCurrentIndex(idx)
+        self.update_dots()
+        self.timer.start(5000)  # Reset timer
+    
+    def update_dots(self):
+        for i, dot in enumerate(self.dot_btns):
+            if i == self.current:
+                dot.setStyleSheet(f"background: {COLORS['primary']}; border-radius: 5px;")
+            else:
+                dot.setStyleSheet(f"background: {COLORS['medium_gray']}; border-radius: 5px;")
+
+# ==================== PRODUCT CARD ====================
+class ProductCard(QFrame):
+    clicked = pyqtSignal()
+    add_to_cart = pyqtSignal(object, str)
+    
+    def __init__(self, product: Product):
+        super().__init__()
+        self.product = product
+        self.setFixedSize(250, 360)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setup_ui()
+    
+    def setup_ui(self):
+        self.setStyleSheet(f"""
+            QFrame {{
+                background: {COLORS['white']};
+                border: 1px solid {COLORS['light_gray']};
+                border-radius: 8px;
+            }}
+            QFrame:hover {{
+                border: 2px solid {COLORS['primary']};
+                box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+            }}
+        """)
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        
+        # Image container with badge overlay
+        img_container = QWidget()
+        img_layout = QVBoxLayout(img_container)
+        img_layout.setContentsMargins(0, 0, 0, 0)
+        
+        self.img_lbl = QLabel()
+        self.img_lbl.setFixedSize(230, 200)
+        self.img_lbl.setAlignment(Qt.AlignCenter)
+        self.img_lbl.setStyleSheet(f"""
+            background: {COLORS['lighter_gray']};
+            border-radius: 6px;
+            font-size: 11px;
+            color: {COLORS['medium_gray']};
+        """)
+        self.img_lbl.setText("Loading...")
+        
+        # Load image async
+        self.loader = ImageLoader(self.product.img_url, QSize(230, 200))
+        self.loader.loaded.connect(self.on_image_loaded)
+        self.loader.error.connect(self.on_image_error)
+        self.loader.start()
+        
+        img_layout.addWidget(self.img_lbl)
+        
+        # Badge in top-right corner
+        if self.product.badge:
+            badge = BadgeWidget(self.product.badge)
+            badge.setParent(self.img_lbl)
+            badge.move(160, 10)
+        
+        layout.addWidget(img_container)
+        
+        # Product info
+        name = QLabel(self.product.name)
+        name.setFont(QFont("Arial", 10, QFont.Bold))
+        name.setStyleSheet(f"color: {COLORS['dark']};")
+        name.setWordWrap(True)
+        name.setMaximumHeight(32)
+        layout.addWidget(name)
+        
+        # Rating
+        rating_layout = QHBoxLayout()
+        rating_layout.setContentsMargins(0, 0, 0, 0)
+        
+        stars = int(self.product.rating)
+        half_star = self.product.rating - stars >= 0.5
+        rating_text = f"{'★' * stars}{'☆' * (5-stars)}"
+        if half_star and stars < 5:
+            rating_text = f"{'★' * stars}½{'☆' * (4-stars)}"
+        
+        rating = QLabel(rating_text)
+        rating.setFont(QFont("Arial", 9))
+        rating.setStyleSheet("color: #ffa500;")
+        rating_layout.addWidget(rating)
+        
+        rating_layout.addStretch()
+        
+        reviews = QLabel(f"({self.product.reviews:,})")
+        reviews.setFont(QFont("Arial", 8))
+        reviews.setStyleSheet(f"color: {COLORS['medium_gray']};")
+        rating_layout.addWidget(reviews)
+        
+        layout.addLayout(rating_layout)
+        
+        # Price and stock
+        bottom_layout = QHBoxLayout()
+        
+        price = QLabel(f"${self.product.price}")
+        price.setFont(QFont("Arial", 14, QFont.Bold))
+        price.setStyleSheet(f"color: {COLORS['primary']};")
+        bottom_layout.addWidget(price)
+        
+        bottom_layout.addStretch()
+        
+        # Stock indicator
+        if self.product.stock > 10:
+            stock = QLabel("✓ In Stock")
+            stock.setFont(QFont("Arial", 8))
+            stock.setStyleSheet(f"color: {COLORS['success']};")
+        elif self.product.stock > 0:
+            stock = QLabel(f"⚠️ {self.product.stock} left")
+            stock.setFont(QFont("Arial", 8))
+            stock.setStyleSheet(f"color: {COLORS['warning']};")
+        else:
+            stock = QLabel("✗ Out of Stock")
+            stock.setFont(QFont("Arial", 8))
+            stock.setStyleSheet(f"color: {COLORS['danger']};")
+        bottom_layout.addWidget(stock)
+        
+        layout.addLayout(bottom_layout)
+        
+        # Quick add to cart button
+        self.quick_add_btn = QPushButton("+ Add to Cart")
+        self.quick_add_btn.setFixedHeight(30)
+        self.quick_add_btn.setCursor(Qt.PointingHandCursor)
+        self.quick_add_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['primary']};
+                color: {COLORS['white']};
+                border: none;
+                border-radius: 4px;
+                font-size: 10px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background: {COLORS['primary_hover']};
+            }}
+        """)
+        self.quick_add_btn.clicked.connect(self.on_quick_add)
+        layout.addWidget(self.quick_add_btn)
+    
+    def on_image_loaded(self, pixmap: QPixmap):
+        self.img_lbl.setPixmap(pixmap)
+    
+    def on_image_error(self):
+        # Set placeholder
+        placeholder = PlaceholderPixmap.create(QSize(230, 200), self.product.name)
+        self.img_lbl.setPixmap(placeholder)
+    
+    def on_quick_add(self, event):
+        if self.product.stock > 0:
+            self.add_to_cart.emit(self.product, None)
+    
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+
+# ==================== PRODUCT DETAIL DIALOG ====================
+class DetailDialog(QDialog):
+    add_to_cart = pyqtSignal(object, str)
+    
+    def __init__(self, product: Product, state: AppState, parent=None):
+        super().__init__(parent)
+        self.product = product
+        self.state = state
+        self.setWindowTitle(f"{product.name} - {APP_NAME}")
+        self.setFixedSize(1000, 700)
+        self.setModal(True)
+        self.setStyleSheet(f"background: {COLORS['white']};")
+        self.setup_ui()
+    
+    def setup_ui(self):
+        layout = QHBoxLayout(self)
+        layout.setSpacing(30)
+        layout.setContentsMargins(30, 30, 30, 30)
+        
+        # Left: Image
+        left = QWidget()
+        left.setFixedWidth(400)
+        ll = QVBoxLayout(left)
+        
+        self.img = QLabel()
+        self.img.setFixedSize(400, 400)
+        self.img.setAlignment(Qt.AlignCenter)
+        self.img.setStyleSheet(f"""
+            background: {COLORS['lighter_gray']};
+            border-radius: 10px;
+            font-size: 14px;
+            color: {COLORS['medium_gray']};
+        """)
+        self.img.setText("Loading image...")
+        
+        self.loader = ImageLoader(self.product.img_url, QSize(400, 400))
+        self.loader.loaded.connect(
+            lambda p: self.img.setPixmap(p)
+        )
+        self.loader.error.connect(
+            lambda: self.img.setPixmap(PlaceholderPixmap.create(QSize(400, 400), self.product.name))
+        )
+        self.loader.start()
+        
+        ll.addWidget(self.img)
+        
+        # Thumbnails for variants (if any)
+        if self.product.variants:
+            thumbs_layout = QHBoxLayout()
+            thumbs_layout.setSpacing(5)
+            
+            for i, variant in enumerate(self.product.variants[:3]):  # Show max 3
+                thumb = QLabel(variant[:15])
+                thumb.setFixedSize(80, 30)
+                thumb.setAlignment(Qt.AlignCenter)
+                thumb.setStyleSheet(f"""
+                    QLabel {{
+                        background: {COLORS['bg']};
+                        border: 1px solid {COLORS['light_gray']};
+                        border-radius: 4px;
+                        font-size: 9px;
+                        color: {COLORS['medium_gray']};
+                    }}
+                """)
+                thumb.setCursor(Qt.PointingHandCursor)
+                thumbs_layout.addWidget(thumb)
+            
+            ll.addLayout(thumbs_layout)
+        
+        ll.addStretch()
+        layout.addWidget(left)
+        
+        # Right: Details
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setSpacing(10)
+        
+        # Badge
+        if self.product.badge:
+            rl.addWidget(BadgeWidget(self.product.badge))
+        
+        # Name
+        name = QLabel(self.product.name)
+        name.setFont(QFont("Arial", 22, QFont.Bold))
+        name.setStyleSheet(f"color: {COLORS['dark']};")
+        name.setWordWrap(True)
+        rl.addWidget(name)
+        
+        # Description
+        desc = QLabel(self.product.desc)
+        desc.setFont(QFont("Arial", 11))
+        desc.setStyleSheet(f"color: {COLORS['medium_gray']};")
+        desc.setWordWrap(True)
+        rl.addWidget(desc)
+        
+        # Price
+        price = QLabel(f"${self.product.price}")
+        price.setFont(QFont("Arial", 28, QFont.Bold))
+        price.setStyleSheet(f"color: {COLORS['primary']}; margin: 10px 0;")
+        rl.addWidget(price)
+        
+        # Rating and reviews
+        rating_layout = QHBoxLayout()
+        
+        stars = int(self.product.rating)
+        half_star = self.product.rating - stars >= 0.5
+        stars_text = f"{'★' * stars}{'☆' * (5-stars)}"
+        if half_star and stars < 5:
+            stars_text = f"{'★' * stars}½{'☆' * (4-stars)}"
+        
+        rating = QLabel(f"{stars_text} {self.product.rating}/5")
+        rating.setFont(QFont("Arial", 12))
+        rating.setStyleSheet("color: #ffa500;")
+        rating_layout.addWidget(rating)
+        
+        rating_layout.addSpacing(10)
+        
+        reviews = QLabel(f"{self.product.reviews:,} reviews")
+        reviews.setFont(QFont("Arial", 10))
+        reviews.setStyleSheet(f"color: {COLORS['medium_gray']};")
+        rating_layout.addWidget(reviews)
+        
+        rating_layout.addStretch()
+        rl.addLayout(rating_layout)
+        
+        # Stock status
+        if self.product.stock > 10:
+            stock_text = f"✅ In Stock - {self.product.stock} available"
+            stock_color = COLORS['success']
+        elif self.product.stock > 0:
+            stock_text = f"⚠️ Low Stock - Only {self.product.stock} left!"
+            stock_color = COLORS['warning']
+        else:
+            stock_text = "❌ Out of Stock"
+            stock_color = COLORS['danger']
+        
+        stock = QLabel(stock_text)
+        stock.setFont(QFont("Arial", 11, QFont.Bold))
+        stock.setStyleSheet(f"color: {stock_color}; margin: 10px 0;")
+        rl.addWidget(stock)
+        
+        # Variant selector
+        if self.product.variants:
+            var_lbl = QLabel("SELECT FLAVOR:")
+            var_lbl.setFont(QFont("Arial", 9, QFont.Bold))
+            var_lbl.setStyleSheet(f"color: {COLORS['dark']}; letter-spacing: 1px; margin-top: 15px;")
+            rl.addWidget(var_lbl)
+            
+            self.combo = QComboBox()
+            self.combo.addItems(self.product.variants)
+            self.combo.setFixedHeight(40)
+            self.combo.setCursor(Qt.PointingHandCursor)
+            self.combo.setStyleSheet(f"""
+                QComboBox {{
+                    background: {COLORS['white']};
+                    border: 2px solid {COLORS['light_gray']};
+                    border-radius: 6px;
+                    padding: 0 12px;
+                    color: {COLORS['dark']};
+                    font-size: 12px;
+                }}
+                QComboBox:hover {{
+                    border-color: {COLORS['primary']};
+                }}
+            """)
+            rl.addWidget(self.combo)
+        else:
+            self.combo = None
+        
+        rl.addStretch()
+        
+        # Customer reviews preview
+        if self.product.review_texts:
+            rev_lbl = QLabel("CUSTOMER REVIEWS:")
+            rev_lbl.setFont(QFont("Arial", 9, QFont.Bold))
+            rev_lbl.setStyleSheet(f"color: {COLORS['dark']}; letter-spacing: 1px; margin-top: 15px;")
+            rl.addWidget(rev_lbl)
+            
+            rev_scroll = QScrollArea()
+            rev_scroll.setFixedHeight(120)
+            rev_scroll.setWidgetResizable(True)
+            rev_scroll.setStyleSheet(f"""
+                QScrollArea {{
+                    background: {COLORS['bg']};
+                    border: 1px solid {COLORS['light_gray']};
+                    border-radius: 6px;
+                }}
+            """)
+            
+            rev_widget = QWidget()
+            rev_layout = QVBoxLayout(rev_widget)
+            
+            for rev_text in self.product.review_texts[:3]:
+                rev = QLabel(f"★★★★★ \"{rev_text}\"")
+                rev.setFont(QFont("Arial", 9))
+                rev.setStyleSheet(f"color: {COLORS['dark']}; padding: 5px; background: transparent;")
+                rev.setWordWrap(True)
+                rev_layout.addWidget(rev)
+            
+            rev_scroll.setWidget(rev_widget)
+            rl.addWidget(rev_scroll)
+        
+        rl.addStretch()
+        
+        # Action buttons
+        btn_layout = QHBoxLayout()
+        btn_layout.setSpacing(15)
+        
+        add_btn = QPushButton("ADD TO CART")
+        add_btn.setFixedHeight(48)
+        add_btn.setCursor(Qt.PointingHandCursor)
+        if self.product.stock > 0:
+            add_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {COLORS['primary']};
+                    color: {COLORS['white']};
+                    border: none;
+                    border-radius: 6px;
+                    font-size: 12px;
+                    font-weight: bold;
+                    letter-spacing: 1px;
+                }}
+                QPushButton:hover {{
+                    background: {COLORS['primary_hover']};
+                }}
+            """)
+            add_btn.clicked.connect(self.on_add_cart)
+        else:
+            add_btn.setText("OUT OF STOCK")
+            add_btn.setEnabled(False)
+            add_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {COLORS['light_gray']};
+                    color: {COLORS['medium_gray']};
+                    border: none;
+                    border-radius: 6px;
+                    font-size: 12px;
+                    font-weight: bold;
+                }}
+            """)
+        
+        btn_layout.addWidget(add_btn)
+        
+        close_btn = QPushButton("CLOSE")
+        close_btn.setFixedHeight(48)
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['bg']};
+                color: {COLORS['dark']};
+                border: 2px solid {COLORS['light_gray']};
+                border-radius: 6px;
+                font-size: 12px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                border-color: {COLORS['primary']};
+            }}
+        """)
+        close_btn.clicked.connect(self.close)
+        btn_layout.addWidget(close_btn)
+        
+        rl.addLayout(btn_layout)
+        layout.addWidget(right)
+    
+    def on_add_cart(self):
+        variant = self.combo.currentText() if self.combo else None
+        success = self.state.add_to_cart(self.product, variant)
+        
+        if success:
+            QMessageBox.information(self, "Success", "Item added to cart!")
+        else:
+            QMessageBox.warning(self, "Stock Limit", "Cannot add more than available stock!")
+    
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.close()
+
+# ==================== CART DIALOG ====================
+class CartDialog(QDialog):
+    def __init__(self, state: AppState, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self.setWindowTitle(f"Shopping Cart - {APP_NAME}")
+        self.setFixedSize(800, 700)
+        self.setModal(True)
+        self.setStyleSheet(f"background: {COLORS['white']};")
+        self.setup_ui()
+    
+    def setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(25, 25, 25, 25)
+        
+        # Title and clear button
+        title_layout = QHBoxLayout()
+        
+        title = QLabel("🛒 SHOPPING CART")
+        title.setFont(QFont("Arial", 20, QFont.Bold))
+        title.setStyleSheet(f"color: {COLORS['dark']};")
+        title_layout.addWidget(title)
+        
+        title_layout.addStretch()
+        
+        if self.state.cart_items:
+            clear_btn = QPushButton("Clear All")
+            clear_btn.setCursor(Qt.PointingHandCursor)
+            clear_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: transparent;
+                    color: {COLORS['primary']};
+                    border: none;
+                    font-size: 11px;
+                    text-decoration: underline;
+                }}
+                QPushButton:hover {{
+                    color: {COLORS['primary_hover']};
+                }}
+            """)
+            clear_btn.clicked.connect(self.clear_cart)
+            title_layout.addWidget(clear_btn)
+        
+        layout.addLayout(title_layout)
+        
+        # Cart items area
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet("""
+            QScrollArea {
+                border: none;
+                background: transparent;
+            }
+        """)
+        
+        self.scroll_widget = QWidget()
+        self.scroll_layout = QVBoxLayout(self.scroll_widget)
+        self.scroll_layout.setSpacing(10)
+        
+        self.scroll.setWidget(self.scroll_widget)
+        layout.addWidget(self.scroll)
+        
+        # Empty state
+        if not self.state.cart_items:
+            self.show_empty_state()
+            return
+        
+        # Populate cart items
+        self.refresh_cart_items()
+        
+        # Total and checkout
+        total_frame = QFrame()
+        total_frame.setStyleSheet(f"""
+            QFrame {{
+                background: {COLORS['bg']};
+                border-radius: 8px;
+                padding: 20px;
+                margin-top: 20px;
+            }}
+        """)
+        tl = QVBoxLayout(total_frame)
+        
+        # Subtotal
+        subtotal_layout = QHBoxLayout()
+        subtotal_label = QLabel("Subtotal:")
+        subtotal_label.setFont(QFont("Arial", 12))
+        subtotal_label.setStyleSheet(f"color: {COLORS['medium_gray']};")
+        subtotal_layout.addWidget(subtotal_label)
+        
+        subtotal_layout.addStretch()
+        
+        self.subtotal_price = QLabel(f"${self.state.get_cart_total():.2f}")
+        self.subtotal_price.setFont(QFont("Arial", 14))
+        self.subtotal_price.setStyleSheet(f"color: {COLORS['dark']};")
+        subtotal_layout.addWidget(self.subtotal_price)
+        tl.addLayout(subtotal_layout)
+        
+        # Total
+        total_layout = QHBoxLayout()
+        total_label = QLabel("TOTAL:")
+        total_label.setFont(QFont("Arial", 16, QFont.Bold))
+        total_label.setStyleSheet(f"color: {COLORS['dark']};")
+        total_layout.addWidget(total_label)
+        
+        total_layout.addStretch()
+        
+        self.total_price = QLabel(f"${self.state.get_cart_total():.2f}")
+        self.total_price.setFont(QFont("Arial", 22, QFont.Bold))
+        self.total_price.setStyleSheet(f"color: {COLORS['primary']};")
+        total_layout.addWidget(self.total_price)
+        tl.addLayout(total_layout)
+        
+        layout.addWidget(total_frame)
+        
+        # Action buttons
+        btn_layout = QHBoxLayout()
+        btn_layout.setSpacing(15)
+        
+        checkout_btn = QPushButton("PROCEED TO CHECKOUT")
+        checkout_btn.setFixedHeight(50)
+        checkout_btn.setCursor(Qt.PointingHandCursor)
+        checkout_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['primary']};
+                color: {COLORS['white']};
+                border: none;
+                border-radius: 6px;
+                font-size: 13px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background: {COLORS['primary_hover']};
+            }}
+        """)
+        checkout_btn.clicked.connect(self.checkout)
+        btn_layout.addWidget(checkout_btn)
+        
+        continue_btn = QPushButton("CONTINUE SHOPPING")
+        continue_btn.setFixedHeight(50)
+        continue_btn.setCursor(Qt.PointingHandCursor)
+        continue_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['white']};
+                color: {COLORS['dark']};
+                border: 2px solid {COLORS['light_gray']};
+                border-radius: 6px;
+                font-size: 13px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                border-color: {COLORS['primary']};
+            }}
+        """)
+        continue_btn.clicked.connect(self.close)
+        btn_layout.addWidget(continue_btn)
+        
+        layout.addLayout(btn_layout)
+    
+    def show_empty_state(self):
+        empty = EmptyStateWidget("Your cart is empty", "🛒")
+        self.scroll_layout.addWidget(empty)
+        
+        shop_btn = QPushButton("START SHOPPING")
+        shop_btn.setFixedSize(180, 45)
+        shop_btn.setCursor(Qt.PointingHandCursor)
+        shop_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['primary']};
+                color: {COLORS['white']};
+                border: none;
+                border-radius: 22px;
+                font-size: 12px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background: {COLORS['primary_hover']};
+            }}
+        """)
+        shop_btn.clicked.connect(self.close)
+        self.scroll_layout.addWidget(shop_btn, 0, Qt.AlignCenter)
+    
+    def refresh_cart_items(self):
+        # Clear existing items
+        while self.scroll_layout.count():
+            item = self.scroll_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        
+        # Add current items
+        for item in self.state.cart_items.values():
+            self.add_cart_item_widget(item)
+    
+    def add_cart_item_widget(self, item: CartItem):
+        item_frame = QFrame()
+        item_frame.setStyleSheet(f"""
+            QFrame {{
+                background: {COLORS['bg']};
+                border: 1px solid {COLORS['light_gray']};
+                border-radius: 8px;
+                padding: 15px;
+            }}
+        """)
+        
+        il = QHBoxLayout(item_frame)
+        il.setSpacing(15)
+        
+        # Product image
+        img_label = QLabel()
+        img_label.setFixedSize(60, 60)
+        img_label.setStyleSheet(f"background: {COLORS['lighter_gray']}; border-radius: 4px;")
+        
+        # Load image async
+        loader = ImageLoader(item.product.img_url, QSize(60, 60))
+        loader.loaded.connect(lambda p: img_label.setPixmap(p))
+        loader.error.connect(
+            lambda: img_label.setPixmap(PlaceholderPixmap.create(QSize(60, 60), item.product.name))
+        )
+        loader.start()
+        
+        il.addWidget(img_label)
+        
+        # Product info
+        info_layout = QVBoxLayout()
+        info_layout.setSpacing(3)
+        
+        name_lbl = QLabel(item.product.name)
+        name_lbl.setFont(QFont("Arial", 11, QFont.Bold))
+        name_lbl.setStyleSheet(f"color: {COLORS['dark']};")
+        info_layout.addWidget(name_lbl)
+        
+        if item.variant:
+            variant_lbl = QLabel(f"Flavor: {item.variant}")
+            variant_lbl.setFont(QFont("Arial", 9))
+            variant_lbl.setStyleSheet(f"color: {COLORS['medium_gray']};")
+            info_layout.addWidget(variant_lbl)
+        
+        price_lbl = QLabel(f"${item.product.price} each")
+        price_lbl.setFont(QFont("Arial", 10))
+        price_lbl.setStyleSheet(f"color: {COLORS['primary']};")
+        info_layout.addWidget(price_lbl)
+        
+        il.addLayout(info_layout)
+        il.addStretch()
+        
+        # Quantity controls
+        qty_layout = QHBoxLayout()
+        qty_layout.setSpacing(5)
+        
+        minus_btn = QPushButton("-")
+        minus_btn.setFixedSize(30, 30)
+        minus_btn.setCursor(Qt.PointingHandCursor)
+        minus_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['light_gray']};
+                border: none;
+                border-radius: 15px;
+                font-size: 14px;
+                font-weight: bold;
+                color: {COLORS['dark']};
+            }}
+            QPushButton:hover {{
+                background: {COLORS['medium_gray']};
+                color: {COLORS['white']};
+            }}
+        """)
+        minus_btn.clicked.connect(lambda: self.state.update_quantity(item.get_key(), -1))
+        qty_layout.addWidget(minus_btn)
+        
+        qty_lbl = QLabel(str(item.quantity))
+        qty_lbl.setFont(QFont("Arial", 12, QFont.Bold))
+        qty_lbl.setStyleSheet(f"color: {COLORS['dark']}; padding: 0 10px;")
+        qty_lbl.setAlignment(Qt.AlignCenter)
+        qty_lbl.setFixedWidth(40)
+        qty_layout.addWidget(qty_lbl)
+        
+        plus_btn = QPushButton("+")
+        plus_btn.setFixedSize(30, 30)
+        plus_btn.setCursor(Qt.PointingHandCursor)
+        plus_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['primary']};
+                color: {COLORS['white']};
+                border: none;
+                border-radius: 15px;
+                font-size: 14px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background: {COLORS['primary_hover']};
+            }}
+        """)
+        
+        plus_btn.clicked.connect(lambda: self.state.update_quantity(item.get_key(), 1))
+        qty_layout.addWidget(plus_btn)
+        
+        il.addLayout(qty_layout)
+        
+        # Item total
+        item_total = float(item.product.price) * item.quantity
+        total_lbl = QLabel(f"${item_total:.2f}")
+        total_lbl.setFont(QFont("Arial", 13, QFont.Bold))
+        total_lbl.setStyleSheet(f"color: {COLORS['primary']}; padding: 0 15px;")
+        total_lbl.setFixedWidth(80)
+        total_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        il.addWidget(total_lbl)
+        
+        # Delete button
+        del_btn = QPushButton("×")
+        del_btn.setFixedSize(30, 30)
+        del_btn.setCursor(Qt.PointingHandCursor)
+        del_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent;
+                color: {COLORS['medium_gray']};
+                border: none;
+                font-size: 20px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                color: {COLORS['primary']};
+            }}
+        """)
+        del_btn.clicked.connect(lambda: self.state.remove_from_cart(item.get_key()))
+        il.addWidget(del_btn)
+        
+        self.scroll_layout.addWidget(item_frame)
+    
+    def clear_cart(self):
+        reply = QMessageBox.question(
+            self, 'Clear Cart',
+            'Remove all items from your cart?',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if reply == QMessageBox.Yes:
+            self.state.clear_cart()
+            self.close()
+    
+    def checkout(self):
+        total = self.state.get_cart_total()
+        count = self.state.get_cart_count()
+        
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Information)
+        msg.setWindowTitle("Checkout")
+        msg.setText(f"Order Summary\n\nItems: {count}\nTotal: ${total:.2f}\n\nProceed to checkout?")
+        msg.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+        
+        if msg.exec_() == QMessageBox.Ok:
+            QMessageBox.information(self, "Order Placed", 
+                f"Thank you for your order!\n\nA confirmation has been sent.\nTotal: ${total:.2f}")
+            self.state.clear_cart()
+            self.close()
+    
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.close()
+
+# ==================== DATA SCRAPER ====================
+class ProductScraper(QThread):
+    done = pyqtSignal(list)
+    error = pyqtSignal(str)
+    progress = pyqtSignal(int)
+    
+    def run(self):
+        try:
+            # Simulate loading progress
+            for i in range(101):
+                self.progress.emit(i)
+                self.msleep(20)
+            
+            # Load sample products
+            products = self.get_sample_products()
+            self.done.emit(products)
+        except Exception as e:
+            self.error.emit(f"Failed to load products: {str(e)}")
+    
+    def get_sample_products(self):
+        """Get comprehensive sample product data"""
+        return [
+            Product(
+                "Gorilla Mode", "Comprehensive Pre-Workout Formula", "59.99",
+                "https://gorillamind.com/cdn/shop/files/GM_HERO_Mode_RedGummyFish_1500x1500_9fd1f8cd-9d1b-4502-ae28-71c23ebf65c9-_1.png",
+                "Pre-Workout", ["Red Gummy Fish", "Cherry Blackout", "Blue Raspberry", "Bombsicle"], 
+                4.8, 14400, ["Best pre-workout on the market!", "Insane pumps and energy", "Life changing!"], 
+                95, "BEST SELLER", tags=["preworkout", "energy", "pump"]
+            ),
+            Product(
+                "Gorilla Mind Energy", "Energy Drink 12 Pack", "34.99",
+                "https://gorillamind.com/cdn/shop/files/GM_CASEHERO_EnergyDrink_RedGummyFish_1500x1500_2c1cccb6-cdcf-4006-b11a-6f1e973f40ad.png",
+                "Energy Drinks", ["Red Gummy Fish", "Mango Peach", "Blue Raspberry"], 
+                4.6, 8200, ["Clean energy, no jitters", "Tastes amazing!", "Perfect for workouts"], 
+                150, "NEW", tags=["energy", "drink", "refreshment"]
+            ),
+            Product(
+                "Gorilla Mode Nitric", "Stimulant Free Pre-Workout", "59.99",
+                "https://gorillamind.com/cdn/shop/files/GM_HERO_Nitric_RedGummyFish_1500x1500_b99f6db1-63eb-43b8-b489-63f23374260e-_1.png",
+                "Pre-Workout", ["Red Gummy Fish", "Orange Rush", "Cherry Blackout"], 
+                4.7, 4700, ["Best stim-free pre!", "Great for evening workouts", "Pumps are incredible"], 
+                78, None, tags=["stimfree", "pump", "night"]
+            ),
+            Product(
+                "Gorilla Mind Smooth", "Premium Nootropic Formula", "44.99",
+                "https://gorillamind.com/cdn/shop/files/Gorilla-Mind-Smooth.png",
+                "Nootropics", [], 4.5, 3100, ["Amazing focus", "No jitters", "Perfect for studying"], 
+                120, None, tags=["nootropic", "focus", "mental"]
+            ),
+            Product(
+                "Gorilla Whey", "Premium Whey Protein Isolate", "49.99",
+                "https://gorillamind.com/cdn/shop/files/GMProtein_MilkChocolateFront1028_2_3a4a310c-93c5-42d0-b935-7b8281532220.png",
+                "Build Muscle", ["Milk Chocolate", "Vanilla Ice Cream", "Peanut Butter Cup"], 
+                4.9, 6800, ["Best tasting protein!", "Mixes perfectly", "Great quality"], 
+                200, "BEST SELLER", tags=["protein", "muscle", "recovery"]
+            ),
+            Product(
+                "Sigma", "Testosterone Support Formula", "49.99",
+                "https://gorillamind.com/cdn/shop/files/Sigma-Render.png",
+                "Health & Wellness", [], 4.4, 2800, ["Feel stronger", "Great natural boost", "Works well"], 
+                65, None, tags=["testosterone", "health", "wellness"]
+            ),
+            Product(
+                "Gorilla Mode Lightning", "Extreme Stim Pre-Workout", "64.99",
+                "https://gorillamind.com/cdn/shop/files/GM_HERO_Lightning_BlueRaspberry_1500x1500_47e0b5a3-50ff-4f3d-b040-bfd1ea620fb0.png",
+                "Pre-Workout", ["Blue Raspberry", "Bombsicle", "Cherry Blackout"], 
+                4.6, 5200, ["Extremely potent!", "Amazing energy", "Best high-stim pre"], 
+                45, "NEW", tags=["extreme", "energy", "stim"]
+            ),
+            Product(
+                "Gorilla Dream", "Sleep & Recovery Formula", "39.99",
+                "https://gorillamind.com/cdn/shop/files/Gorilla-Dream-Front-060524.png",
+                "Recovery", [], 4.7, 3600, ["Best sleep ever", "Wake up refreshed", "Game changer"], 
+                110, None, tags=["sleep", "recovery", "rest"]
+            ),
+            Product(
+                "Respawn", "Energy & Focus Drink", "34.99",
+                "https://gorillamind.com/cdn/shop/files/RESPAWN_CASE_WatermelonKiwi_web.png",
+                "Energy Drinks", ["Watermelon Kiwi", "Blue Raspberry", "Mango Peach"], 
+                4.5, 5100, ["Great for gaming", "Smooth energy", "Love the taste"], 
+                88, "LIMITED", tags=["gaming", "focus", "energy"]
+            ),
+            Product(
+                "Gorilla Mind Rush", "Fast-Acting Nootropic", "39.99",
+                "https://gorillamind.com/cdn/shop/files/Gorilla-Rush.png",
+                "Nootropics", [], 4.6, 2900, ["Instant focus", "No crash", "Perfect for work"], 
+                75, None, tags=["fast", "focus", "nootropic"]
+            ),
+            Product(
+                "Creatine Monohydrate", "Micronized Creatine", "29.99",
+                "https://gorillamind.com/cdn/shop/files/Creatine-Render.png",
+                "Build Muscle", [], 4.8, 4200, ["Pure quality", "Mixes well", "Great value"], 
+                0, "SALE", tags=["creatine", "strength", "value"]
+            ),
+            Product(
+                "EAA Max", "Essential Amino Acids", "44.99",
+                "https://gorillamind.com/cdn/shop/files/EAA_Hero_GrapeBubbleGum.png",
+                "Recovery", ["Grape Bubble Gum", "Fruit Punch", "Lemonade"], 
+                4.6, 3400, ["Great for recovery", "Tastes amazing", "Works well"], 
+                140, None, tags=["amino", "recovery", "hydration"]
+            ),
+        ]
+
+# ==================== MAIN WINDOW ====================
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.state = AppState()
+        self.setup_window()
+        self.setup_ui()
+        self.setup_shortcuts()
+        self.load_products()
+        
+        # Connect signals
+        self.state.products_loaded.connect(self.on_products_loaded)
+        self.state.filter_changed.connect(self.on_filter_changed)
+        self.state.cart_updated.connect(self.on_cart_updated)
+        self.state.error_occurred.connect(self.on_error)
+    
+    def setup_window(self):
+        """Setup window properties and styling"""
+        self.setWindowTitle(f"{APP_NAME} v{VERSION}")
+        self.setGeometry(100, 50, 1400, 900)
+        self.setStyleSheet(f"background: {COLORS['bg']};")
+        
+        # Set window icon
+        self.setWindowIcon(QIcon())
+        
+        # Center window on screen
+        screen_geo = QDesktopWidget().screenGeometry()
+        self.move(
+            (screen_geo.width() - self.width()) // 2,
+            (screen_geo.height() - self.height()) // 2
+        )
+    
+    def setup_ui(self):
+        """Setup main UI components"""
+        cent = QWidget()
+        self.setCentralWidget(cent)
+        main = QVBoxLayout(cent)
+        main.setContentsMargins(0, 0, 0, 0)
+        main.setSpacing(0)
+        
+        # Sticky header
+        self.header = StickyHeader(self.state)
+        self.header.cart_btn.clicked.connect(self.show_cart)
+        main.addWidget(self.header)
+        
+        # Main content area
+        self.content_stack = QStackedWidget()
+        
+        # Products view
+        self.products_view = self.create_products_view()
+        self.content_stack.addWidget(self.products_view)
+        
+        # Loading view
+        self.loading_view = self.create_loading_view()
+        self.content_stack.addWidget(self.loading_view)
+        
+        # Error view
+        self.error_view = self.create_error_view()
+        self.content_stack.addWidget(self.error_view)
+        
+        # Start with loading view
+        self.content_stack.setCurrentWidget(self.loading_view)
+        
+        main.addWidget(self.content_stack)
+    
+    def create_products_view(self):
+        """Create the main products view with sidebar"""
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        
+        # Filter sidebar
+        self.filter_sidebar = FilterSidebar(self.state)
+        layout.addWidget(self.filter_sidebar)
+        
+        # Products grid area
+        right_container = QWidget()
+        right_layout = QVBoxLayout(right_container)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+        
+        # Hero carousel
+        self.hero = HeroCarousel()
+        right_layout.addWidget(self.hero)
+        
+        # Products grid
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("""
+            QScrollArea {
+                border: none;
+                background: transparent;
+            }
+            QScrollBar:vertical {
+                background: #f0f0f0;
+                width: 12px;
+                border-radius: 6px;
+            }
+            QScrollBar::handle:vertical {
+                background: #e63946;
+                border-radius: 6px;
+                min-height: 30px;
+            }
+        """)
+        
+        self.scroll_widget = QWidget()
+        self.scroll_layout = QVBoxLayout(self.scroll_widget)
+        self.scroll_layout.setContentsMargins(30, 30, 30, 50)
+        self.scroll_layout.setSpacing(0)
+        
+        # Results count
+        self.results_label = QLabel()
+        self.results_label.setFont(QFont("Arial", 11))
+        self.results_label.setStyleSheet(f"color: {COLORS['medium_gray']}; margin-bottom: 20px;")
+        self.scroll_layout.addWidget(self.results_label)
+        
+        # Products grid container
+        self.products_grid_widget = QWidget()
+        self.products_grid_layout = QGridLayout(self.products_grid_widget)
+        self.products_grid_layout.setSpacing(20)
+        self.products_grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.scroll_layout.addWidget(self.products_grid_widget)
+        
+        self.scroll_layout.addStretch()
+        
+        scroll.setWidget(self.scroll_widget)
+        right_layout.addWidget(scroll)
+        
+        layout.addWidget(right_container, 1)  # Take remaining space
+        
+        return container
+    
+    def create_loading_view(self):
+        """Create loading view with progress"""
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setAlignment(Qt.AlignCenter)
+        
+        self.loading_spinner = LoadingSpinner(size=60)
+        layout.addWidget(self.loading_spinner, 0, Qt.AlignCenter)
+        
+        self.loading_label = QLabel("Loading products...")
+        self.loading_label.setFont(QFont("Arial", 14, QFont.Bold))
+        self.loading_label.setStyleSheet(f"color: {COLORS['primary']}; margin-top: 20px;")
+        self.loading_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.loading_label)
+        
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setFixedWidth(300)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setStyleSheet(f"""
+            QProgressBar {{
+                border: 2px solid {COLORS['light_gray']};
+                border-radius: 6px;
+                text-align: center;
+                font-size: 11px;
+                height: 20px;
+                margin-top: 20px;
+            }}
+            QProgressBar::chunk {{
+                background-color: {COLORS['primary']};
+                border-radius: 4px;
+            }}
+        """)
+        layout.addWidget(self.progress_bar, 0, Qt.AlignCenter)
+        
+        return widget
+    
+    def create_error_view(self):
+        """Create error view"""
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setAlignment(Qt.AlignCenter)
+        
+        error_label = QLabel("⚠️ Connection Error")
+        error_label.setFont(QFont("Arial", 16, QFont.Bold))
+        error_label.setStyleSheet(f"color: {COLORS['danger']}; margin-bottom: 10px;")
+        error_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(error_label)
+        
+        message_label = QLabel("Unable to load products. Please check your connection.")
+        message_label.setFont(QFont("Arial", 12))
+        message_label.setStyleSheet(f"color: {COLORS['medium_gray']}; margin-bottom: 30px;")
+        message_label.setAlignment(Qt.AlignCenter)
+        message_label.setWordWrap(True)
+        layout.addWidget(message_label)
+        
+        retry_btn = QPushButton("Retry Connection")
+        retry_btn.setFixedSize(180, 45)
+        retry_btn.setCursor(Qt.PointingHandCursor)
+        retry_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['primary']};
+                color: {COLORS['white']};
+                border: none;
+                border-radius: 22px;
+                font-size: 12px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background: {COLORS['primary_hover']};
+            }}
+        """)
+        retry_btn.clicked.connect(self.load_products)
+        layout.addWidget(retry_btn, 0, Qt.AlignCenter)
+        
+        offline_btn = QPushButton("Use Offline Mode")
+        offline_btn.setFixedSize(180, 45)
+        offline_btn.setCursor(Qt.PointingHandCursor)
+        offline_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent;
+                color: {COLORS['primary']};
+                border: 2px solid {COLORS['primary']};
+                border-radius: 22px;
+                font-size: 12px;
+                font-weight: bold;
+                margin-top: 10px;
+            }}
+            QPushButton:hover {{
+                background: {COLORS['primary_light']};
+            }}
+        """)
+        offline_btn.clicked.connect(self.use_offline_mode)
+        layout.addWidget(offline_btn, 0, Qt.AlignCenter)
+        
+        return widget
+    
+    def setup_shortcuts(self):
+        """Setup keyboard shortcuts"""
+        # Ctrl+F to focus search
+        search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        search_shortcut.activated.connect(self.focus_search)
+        
+        # Escape to clear search
+        escape_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        escape_shortcut.activated.connect(self.clear_search)
+        
+        # Ctrl+Q to quit
+        quit_shortcut = QShortcut(QKeySequence("Ctrl+Q"), self)
+        quit_shortcut.activated.connect(self.close)
+    
+    def load_products(self):
+        """Load products from scraper"""
+        self.content_stack.setCurrentWidget(self.loading_view)
+        self.progress_bar.setValue(0)
+        
+        self.scraper = ProductScraper()
+        self.scraper.done.connect(self.on_products_loaded)
+        self.scraper.error.connect(self.on_load_error)
+        self.scraper.progress.connect(self.on_load_progress)
+        self.scraper.start()
+    
+    def on_load_progress(self, value: int):
+        """Update loading progress"""
+        self.progress_bar.setValue(value)
+        self.loading_label.setText(f"Loading products... {value}%")
+    
+    def on_products_loaded(self, products: List[Product]):
+        """Handle successful product load"""
+        self.state.products = products
+        self.state.save_products_cache(products)
+        self.content_stack.setCurrentWidget(self.products_view)
+        self.display_products(products)
+    
+    def on_load_error(self, error: str):
+        """Handle load error"""
+        self.state.error_occurred.emit(error)
+        self.content_stack.setCurrentWidget(self.error_view)
+    
+    def use_offline_mode(self):
+        """Try to use cached products"""
+        if self.state.products:
+            self.content_stack.setCurrentWidget(self.products_view)
+            self.display_products(self.state.products)
+            QMessageBox.information(self, "Offline Mode", 
+                "Using cached products. Some features may be limited.")
+        else:
+            QMessageBox.warning(self, "Offline Mode", 
+                "No cached products available. Please connect to the internet.")
+    
+    def display_products(self, products: List[Product]):
+        """Display products in grid"""
+        filtered = self.state.apply_filters(products)
+        self.update_results_count(len(filtered), len(products))
+        
+        # Clear existing products
+        while self.products_grid_layout.count():
+            item = self.products_grid_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        
+        if not filtered:
+            # Show empty state
+            empty = EmptyStateWidget("No products match your filters", "🔍")
+            self.products_grid_layout.addWidget(empty, 0, 0, 1, 4)
+            return
+        
+        # Calculate columns based on available width
+        view_width = self.products_grid_widget.width()
+        cols = max(3, view_width // 270)  # 250px card + 20px spacing
+        
+        # Add product cards
+        for i, product in enumerate(filtered):
+            row = i // cols
+            col = i % cols
+            
+            card = ProductCard(product)
+            card.clicked.connect(lambda p=product: self.show_product_detail(p))
+            card.add_to_cart.connect(lambda p, v: self.add_to_cart(p, v))
+            
+            self.products_grid_layout.addWidget(card, row, col)
+    
+    def update_results_count(self, filtered_count: int, total_count: int):
+        """Update results count label"""
+        if filtered_count == total_count:
+            self.results_label.setText(f"Showing {filtered_count} products")
+        else:
+            self.results_label.setText(f"Showing {filtered_count} of {total_count} products")
+    
+    def show_product_detail(self, product: Product):
+        """Show product detail dialog"""
+        dialog = DetailDialog(product, self.state, self)
+        dialog.exec_()
+    
+    def add_to_cart(self, product: Product, variant: str = None):
+        """Add product to cart with feedback"""
+        success = self.state.add_to_cart(product, variant)
+        
+        if success:
+            QMessageBox.information(self, "Success", f"Added {product.name} to cart!")
+        else:
+            QMessageBox.warning(self, "Stock Limit", 
+                f"Cannot add more {product.name}. Only {product.stock} in stock.")
+    
+    def show_cart(self):
+        """Show shopping cart dialog"""
+        dialog = CartDialog(self.state, self)
+        dialog.exec_()
+    
+    def on_filter_changed(self):
+        """Handle filter changes"""
+        if self.state.products:
+            self.display_products(self.state.products)
+    
+    def on_cart_updated(self):
+        """Handle cart updates"""
+        # Header updates automatically via signal
+        pass
+    
+    def on_error(self, error: str):
+        """Handle general errors"""
+        QMessageBox.warning(self, "Error", error)
+    
+    def focus_search(self):
+        """Focus search input"""
+        self.header.search_input.setFocus()
+        self.header.search_input.selectAll()
+    
+    def clear_search(self):
+        """Clear search input"""
+        self.header.search_input.clear()
+    
+    def closeEvent(self, event):
+        """Handle window close"""
+        # Save state before closing
+        self.state.save_cart()
+        event.accept()
+
+# ==================== APPLICATION ENTRY POINT ====================
+def main():
+    # Enable high DPI scaling
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(VERSION)
+    
+    # Set application style
+    app.setStyle("Fusion")
+    
+    try:
+        # Create and show main window
+        window = MainWindow()
+        window.show()
+        
+        sys.exit(app.exec_())
+    except Exception as e:
+        print(f"Application crashed: {e}")
+        import traceback
+        traceback.print_exc()
+        QMessageBox.critical(None, "Error", f"Application crashed:\n{str(e)}")
+
+if __name__ == '__main__':
+    main()
